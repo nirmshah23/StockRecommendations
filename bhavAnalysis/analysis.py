@@ -1,4 +1,4 @@
-"""SEC price changes, delivery ratios, and incremental accumulation reports."""
+"""SEC price changes, delivery ratios, accumulation and interpretation rankings."""
 
 import csv
 import io
@@ -23,6 +23,103 @@ LEGACY_FIELDS[LEGACY_FIELDS.index("PriceChangePct")] = "PriceGrowth"
 QUANTITY_FIELDS = ["DeliveryQuantityValue", "DeliveryQuantitySMA", "DeliveryQuantityReadingCount", "DeliveryQuantity"]
 FIELDS = PREVIOUS_FIELDS + QUANTITY_FIELDS
 DAY_FIELDS = ("Date", "PriceChangePct", "DeliveryGrowth", "DeliveryQuantity", "Interpretation", "SMAReadings")
+INTERPRETATION_SCORES = {"Accumulation": 1, "Speculative Trading": 0, "Distribution": -1}
+REPORT_FILENAMES = ("analysis_history.csv", "accumulation_report.csv", "accumulation_report.html",
+                    "interpretation_ranking_report.csv", "interpretation_ranking_report.html")
+
+
+def prepare_report_directory(output_dir):
+    """Move legacy generated files into reports without overwriting different files."""
+    root = Path(output_dir)
+    reports = root / "reports"
+    legacy = [root / name for name in REPORT_FILENAMES if (root / name).exists()]
+    for source in legacy:
+        destination = reports / source.name
+        if destination.exists() and destination.read_bytes() != source.read_bytes():
+            raise BhavcopyError(f"Conflicting report files: {source} and {destination}; reconcile before running")
+    reports.mkdir(parents=True, exist_ok=True)
+    for source in legacy:
+        destination = reports / source.name
+        if destination.exists():
+            source.unlink()  # Identical copy already exists in the new location.
+        else:
+            source.rename(destination)
+    return reports
+
+
+def rsi14(closes):
+    """Wilder RSI from chronological closes; seed with the first 14 changes."""
+    if len(closes) < 15:
+        return ""
+    changes = [current - previous for previous, current in zip(closes, closes[1:])]
+    gain = sum(max(change, 0) / 14 for change in changes[:14])
+    loss = sum(max(-change, 0) / 14 for change in changes[:14])
+    for change in changes[14:]:
+        gain = gain * (13 / 14) + max(change, 0) / 14
+        loss = loss * (13 / 14) + max(-change, 0) / 14
+    if loss == 0:
+        return 100.0 if gain else 50.0
+    return 100 - 100 / (1 + gain / loss)
+
+
+def interpretation_ranking(history, dates, as_of, readings, latest_rsi=None):
+    """Rank symbol/series pairs using available interpretations in the saved-date window."""
+    fields = ["ReportDate", "Symbol", "Series", "SMAReadings", "AvailableDateCount",
+              "ScoredDayCount", "MissingDayCount", "TotalScore", "AccumulationSum",
+              "DistributionSum", "SpeculativeTradingDays", "RSI14", "DaysSinceLatestAccumulation"] + [
+                  f"{field}{i}" for i in range(1, len(dates) + 1)
+                  for field in ("Date", "Interpretation", "Score")]
+    lookup = {(row["Date"], row["Symbol"], row["Series"]): row
+              for row in history if row["Date"] in dates}
+    equities = {(symbol, series) for _, symbol, series in lookup}
+    report, diagnostics = [], []
+    for symbol, series in sorted(equities):
+        item = dict(ReportDate=as_of.isoformat(), Symbol=symbol, Series=series,
+                    SMAReadings=readings, AvailableDateCount=len(dates),
+                    ScoredDayCount=0, MissingDayCount=0, TotalScore=0,
+                    AccumulationSum=0, DistributionSum=0, SpeculativeTradingDays=0,
+                    RSI14=(latest_rsi or {}).get((symbol, series), ""),
+                    DaysSinceLatestAccumulation="")
+        for i, day in enumerate(dates, 1):
+            label = lookup.get((day, symbol, series), {}).get("Interpretation", "")
+            score = INTERPRETATION_SCORES.get(label)
+            item.update({f"Date{i}": day, f"Interpretation{i}": label,
+                         f"Score{i}": "" if score is None else score})
+            if score is not None:
+                item["ScoredDayCount"] += 1
+                item["TotalScore"] += score
+                if score == 1:
+                    item["AccumulationSum"] += score
+                    item["DaysSinceLatestAccumulation"] = len(dates) - i
+                elif score == -1:
+                    item["DistributionSum"] += score
+                else:
+                    item["SpeculativeTradingDays"] += 1
+        item["MissingDayCount"] = len(dates) - item["ScoredDayCount"]
+        if item["ScoredDayCount"]:
+            report.append(item)
+            if item["RSI14"] == "":
+                diagnostics.append(f"{symbol} ({series}): RSI14 unavailable; requires 15 valid closes "
+                                   "and a valid close on the report date")
+        else:
+            diagnostics.append(f"Excluded {symbol} ({series}) from ranking: no valid interpretations in window")
+    report.sort(key=lambda row: (-row["TotalScore"], row["Symbol"], row["Series"]))
+    table = "<p>No equities with valid interpretations.</p>"
+    if report:
+        table = "<table><thead><tr>" + "".join(f"<th>{field}</th>" for field in fields)
+        table += "</tr></thead><tbody>" + "".join(
+            "<tr>" + "".join(f"<td>{escape(str(row[field]))}</td>" for field in fields) + "</tr>"
+            for row in report) + "</tbody></table>"
+    html = (f'<!doctype html><html><head><meta charset="utf-8"><title>Interpretation ranking</title></head>'
+            f'<body><h1>Interpretation ranking — {as_of}</h1><p>Requested trading dates: {readings}; '
+            f'available dates: {len(dates)}. Accumulation: 1; Speculative Trading: 0; Distribution: -1. '
+            'Missing interpretations are unscored. Dates run oldest to newest. '
+            'RSI14 uses Wilder smoothing of saved closes through the report date; '
+            'unavailable values are blank. DaysSinceLatestAccumulation counts available trading dates '
+            'after the latest Accumulation in the report window, including dates with missing '
+            'interpretations; 0 means the latest report reading is Accumulation. '
+            'Blank means no Accumulation in the window.</p>' + table)
+    return fields, report, html, diagnostics
 
 def report_fields(days):
     return ["ReportDate", "Symbol", "Series", "PriceChangeThreshold", "DeliveryGrowthThreshold", "DeliveryQuantityThreshold", "ConsecutiveDays"] + [
@@ -98,8 +195,9 @@ def csv_bytes(fields, rows):
 
 def generate_reports(output_dir, as_of, readings=10, rebuild=False,
                      price_threshold=0, delivery_threshold=1, days=3, quantity_threshold=1):
-    """Use raw observations for windows; calculate only target dates."""
+    """Use raw observations for windows; calculate target dates and ranking gaps."""
     root = Path(output_dir)
+    reports = prepare_report_directory(root)
     sources = []
     for path in root.glob("sec_bhavdata_full_*.csv"):
         match = re.fullmatch(r"sec_bhavdata_full_(\d{8})\.csv", path.name)
@@ -115,8 +213,9 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
         raise BhavcopyError("Downloaded date has no source file")
     target_dates = {day for day, _ in sources[-readings:]} if rebuild else {as_of}
     target_labels = {day.isoformat() for day in target_dates}
+    ranking_dates = [day.isoformat() for day, _ in sources[-readings:]]
 
-    history_path = root / "analysis_history.csv"
+    history_path = reports / "analysis_history.csv"
     retained = []
     upgrade = False
     if history_path.exists():
@@ -137,9 +236,12 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
                     row["Interpretation"] = ""
                 retained.append(row)
 
+    cached_keys = {(row["Date"], row["Symbol"], row["Series"]) for row in retained}
+
     windows = defaultdict(lambda: deque(maxlen=readings))
     quantity_windows = defaultdict(lambda: deque(maxlen=readings))
     calculated, diagnostics = [], []
+    rsi_closes = defaultdict(list)
     if upgrade:
         message = "History upgraded: latest saved dates recalculated; older interpretations cleared"
         LOG.warning(message)
@@ -159,6 +261,13 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
             raw_count = sum(1 for _ in csv.DictReader(handle, skipinitialspace=True))
         excluded = raw_count - len(rows)
         for row in rows:
+            # RSI depends only on closing prices, independently of delivery availability.
+            try:
+                rsi_close = float(row["CLOSE_PRICE"])
+                if math.isfinite(rsi_close) and rsi_close > 0:
+                    rsi_closes[row["SYMBOL"], row["SERIES"]].append((day, rsi_close))
+            except ValueError:
+                pass
             try:
                 close, delivery = float(row["CLOSE_PRICE"]), float(row["DELIV_PER"])
                 if not (math.isfinite(close) and close > 0 and
@@ -177,7 +286,8 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
             except ValueError:
                 quantity = ""
             # Read the prior windows before appending today's values, even for N=1.
-            if day in target_dates:
+            if day in target_dates or (day.isoformat() in ranking_dates and
+                                      (day.isoformat(), *key) not in cached_keys):
                 previous_close, price_change = price_change_pct(close, row["PREV_CLOSE"])
                 price_sma = sum(value[0] / len(window) for value in window) if window else ""
                 delivery_sma = sum(value[1] / len(window) for value in window) if window else ""
@@ -243,10 +353,18 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
             f'price change threshold: {price_threshold}%; delivery threshold: {delivery_threshold}; quantity threshold: {quantity_threshold}; consecutive days: {days}; '
             f'mode: {"latest " + str(readings) + " files" if rebuild or upgrade else "incremental"}.</p>{table}<h2>Data diagnostics</h2>'
             + "".join(f"<p>{escape(message)}</p>" for message in diagnostics) + "</body></html>")
+    ranking_fields, ranking, ranking_html, ranking_diagnostics = interpretation_ranking(
+        history, ranking_dates, as_of, readings,
+        {key: rsi14([close for _, close in observations])
+         for key, observations in rsi_closes.items() if observations[-1][0] == as_of})
+    ranking_html += "<h2>Data diagnostics</h2>" + "".join(
+        f"<p>{escape(message)}</p>" for message in diagnostics + ranking_diagnostics) + "</body></html>"
     # Calculate and serialize everything before publishing any outputs.
     outputs = [(history_path, csv_bytes(FIELDS, history)),
-               (root / "accumulation_report.csv", csv_bytes(fields, report)),
-               (root / "accumulation_report.html", html.encode("utf-8"))]
+               (reports / "accumulation_report.csv", csv_bytes(fields, report)),
+               (reports / "accumulation_report.html", html.encode("utf-8")),
+               (reports / "interpretation_ranking_report.csv", csv_bytes(ranking_fields, ranking)),
+               (reports / "interpretation_ranking_report.html", ranking_html.encode("utf-8"))]
     for path, content in outputs:
         atomic_write(path, content)
     LOG.info("Calculated %d observations; %d accumulation matches", len(calculated), len(report))

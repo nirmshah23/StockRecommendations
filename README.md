@@ -3,7 +3,10 @@
 ## SEC bhavcopy analysis
 
 Run `python -m bhavAnalysis` from the project root to download the latest published
-NSE `sec_bhavdata_full_DDMMYYYY.csv` and generate reports in `data/bhavcopy/`.
+NSE `sec_bhavdata_full_DDMMYYYY.csv` into `data/bhavcopy/` and generate reports
+and analysis history in `data/bhavcopy/reports/`.
+Existing reports and history in `data/bhavcopy/` are moved into `reports/`
+automatically; differing files at both locations cause an error rather than overwrite.
 Source: https://www.nseindia.com/all-reports (Full Bhavcopy and Security Deliverable data).
 The module uses `PREV_CLOSE`, `CLOSE_PRICE`, `DELIV_PER`, and `DELIV_QTY` from this combined file, not UDiFF.
 The old root `download_bhavcopy.py` entry point has been removed.
@@ -61,10 +64,12 @@ unavailable. History records raw quantity as `DeliveryQuantityValue`, its averag
 `ReadingCount` counts prior price/delivery-percentage observations;
 `DeliveryQuantityReadingCount` counts prior valid quantity observations.
 
-Default incremental runs calculate only the downloaded date, replacing its stored
-results (including removing previously calculated rows now excluded). Saved SEC
-files supply earlier SMA observations, but earlier interpretations are not calculated
-automatically. Set `BHAV_RECALCULATE_HISTORY=true` to recalculate only the latest `BHAV_SMA_READINGS` saved trading-day files;
+Default incremental runs recalculate the downloaded date, replacing its stored
+results (including removing previously calculated rows now excluded), and calculate
+missing symbol/series analysis within the latest `BHAV_SMA_READINGS` saved trading dates
+for the interpretation ranking. Existing historical metrics remain cached.
+Saved SEC files supply earlier SMA observations.
+Set `BHAV_RECALCULATE_HISTORY=true` to recalculate only the latest `BHAV_SMA_READINGS` saved trading-day files;
 set it back to `false` for daily operation. Older files still supply SMA inputs,
 but their stored metrics are preserved. If fewer files exist, recalculate all available files.
 Recalculate after changing the SMA window
@@ -93,17 +98,37 @@ or bounded-recalculation behavior. Unknown history schemas remain errors.
 Source files require `PREV_CLOSE` and `DELIV_QTY` columns. Reports include
 `DeliveryQuantity1`, etc., and `DeliveryQuantityThreshold` alongside existing metrics.
 
-Outputs:
+Outputs (all under `data/bhavcopy/reports/`):
 
 - `analysis_history.csv`: date, symbol/series, source values, averages, reading count,
   price change percentage, delivery percentage/quantity ratios, interpretation, and configured window.
 - `accumulation_report.csv` and `accumulation_report.html`: securities whose stored
   interpretations are Accumulation on the latest `BHAV_ACCUMULATION_DAYS` saved trading dates through
   the downloaded date, with dates, price changes, delivery percentage/quantity ratios, interpretations, and windows used.
+- `interpretation_ranking_report.csv` and `interpretation_ranking_report.html`:
+  sum of daily interpretation scores over the latest `BHAV_SMA_READINGS` saved trading
+  dates through and including the downloaded date. Accumulation scores 1, Speculative
+  Trading (Speculation) scores 0, and Distribution scores -1. Results sort by total
+  descending, then symbol and series. Each row shows the requested window, available
+  date count, scored/missing day counts, `AccumulationSum` (sum of +1 scores),
+  `DistributionSum` (sum of -1 scores), `SpeculativeTradingDays` (count of zero-score
+  speculative days), and daily dates, interpretations, and scores
+  oldest to newest. Missing interpretations remain blank and unscored. Equities from
+  any selected date are included if they have at least one valid score; exclusions
+  with no valid scores appear in HTML diagnostics. If fewer files exist, all available
+  dates are used. No additional historical downloads are performed.
+  `RSI14` is calculated independently for each symbol/series using saved closing prices
+  through the report date, including that date. It uses Wilder smoothing, seeded with
+  average gains/losses over the first 14 changes (15 valid closes), and all subsequent
+  saved closes, independently of `BHAV_SMA_READINGS`. Missing/invalid closes are skipped;
+  delivery availability does not affect RSI. Values remain blank with diagnostics if
+  history is insufficient or the report-date close is missing. All gains yield 100,
+  all losses yield 0, and a flat history yields 50. Prices are unadjusted and RSI can
+  differ from Screener due to available history or corporate actions.
 
 The required consecutive dates come from filenames: a missing/excluded observation breaks the
-streak. A first incremental run has only one calculated date; enable history recalculation
-or accumulate the configured number of calculated dates before expecting matches. Empty reports are
+streak. Missing historical analysis inside the ranking window is filled automatically;
+accumulation matches still require the configured number of valid consecutive dates. Empty reports are
 still generated. HTML includes data exclusion diagnostics. Outputs use atomic
 file replacement after calculation; failed downloads/calculations retain previous
 reports. Every successful fresh download overwrites the existing same-date source.
@@ -115,7 +140,8 @@ module rather than presenting an older file as latest. Availability is subject t
 NSE publication delays, outages, and access restrictions.
 
 Options: `--output-dir PATH`, `--lookback 30`, `--attempts 3`, and
-`--as-of YYYY-MM-DD`. For Task Scheduler, use Python arguments `-m bhavAnalysis`
+`--as-of YYYY-MM-DD`. Custom output directories also store generated reports/history
+in a `reports/` subfolder. For Task Scheduler, use Python arguments `-m bhavAnalysis`
 and set the working directory to the project root. No scheduled task is installed.
 
 ## Local configuration

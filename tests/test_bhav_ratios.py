@@ -15,6 +15,7 @@ class RatioTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / "reports").mkdir()
         self.start = date(2026, 11, 9)
 
     def source(self, offset, close=100, delivery=40, extra="", row_day=None, previous=100, quantity=None):
@@ -80,7 +81,7 @@ class RatioTests(unittest.TestCase):
         self.assertEqual(len(report), 1)
         _, report = generate_reports(self.root, day, days=5)
         self.assertEqual(report, [])
-        self.assertIn("5 consecutive", (self.root / "accumulation_report.html").read_text(encoding="utf-8"))
+        self.assertIn("5 consecutive", (self.root / "reports" / "accumulation_report.html").read_text(encoding="utf-8"))
 
     def test_independent_thresholds(self):
         for i in range(4):
@@ -107,10 +108,10 @@ class RatioTests(unittest.TestCase):
         self.assertEqual(history[0]["DeliverySMA"], 25)
         self.assertEqual(len(report), 1)
         self.assertEqual(report[0]["Date1"], "2026-11-11")
-        with (self.root / "accumulation_report.csv").open() as handle:
+        with (self.root / "reports" / "accumulation_report.csv").open() as handle:
             saved = list(csv.DictReader(handle))
         self.assertEqual(len(saved), 1)
-        self.assertIn(str(report[0]["PriceChangePct2"]), (self.root / "accumulation_report.html").read_text(encoding="utf-8"))
+        self.assertIn(str(report[0]["PriceChangePct2"]), (self.root / "reports" / "accumulation_report.html").read_text(encoding="utf-8"))
 
     def test_bounded_recalculation_preserves_older_results(self):
         for i in range(5):
@@ -131,9 +132,9 @@ class RatioTests(unittest.TestCase):
         for i in range(4):
             day = self.source(i, 100 + 10 * i, 20 + 10 * i)
         history, report = generate_reports(self.root, day)
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["ReadingCount"], 3)
-        self.assertEqual(report, [])
+        self.assertEqual(len(history), 4)  # Missing ranking-window analysis is filled.
+        self.assertEqual(history[-1]["ReadingCount"], 3)
+        self.assertEqual(len(report), 1)
         generate_reports(self.root, day, rebuild=True)
         self.source(0, close=50)
         history, _ = generate_reports(self.root, day, readings=2)
@@ -156,7 +157,7 @@ class RatioTests(unittest.TestCase):
         self.assertEqual(len(history), 2)
         self.assertEqual([r["ReadingCount"] for r in history], [0, 0])
         self.assertEqual(report, [])
-        self.assertIn("No qualifying stocks", (self.root / "accumulation_report.html").read_text(encoding="utf-8"))
+        self.assertIn("No qualifying stocks", (self.root / "reports" / "accumulation_report.html").read_text(encoding="utf-8"))
 
     def test_mixed_dates_keep_matching_rows(self):
         day = self.source(0, extra="XYZ, EQ, 08-Nov-2026, 200, 50, 100, 1000\n")
@@ -194,11 +195,11 @@ class RatioTests(unittest.TestCase):
     def test_duplicate_rejected_and_failed_calculation_preserves_reports(self):
         day = self.source(0)
         generate_reports(self.root, day)
-        before = (self.root / "analysis_history.csv").read_bytes()
+        before = (self.root / "reports" / "analysis_history.csv").read_bytes()
         self.source(0, extra="ABC, EQ, 09-Nov-2026, 200, 50, 100, 1000\n")
         with self.assertRaises(BhavcopyError):
             generate_reports(self.root, day)
-        self.assertEqual((self.root / "analysis_history.csv").read_bytes(), before)
+        self.assertEqual((self.root / "reports" / "analysis_history.csv").read_bytes(), before)
 
     def test_price_change_percentage_and_previous_close_validation(self):
         for previous, close, expected in [(100, 110, 10), (100, 90, -10), (100, 100, 0),
@@ -238,7 +239,7 @@ class RatioTests(unittest.TestCase):
         for schema in (LEGACY_FIELDS, PREVIOUS_FIELDS):
             legacy = [{field: (999 if field == "PriceGrowth" else row[field]) for field in schema}
                       for row in history]
-            (self.root / "analysis_history.csv").write_bytes(csv_bytes(schema, legacy))
+            (self.root / "reports" / "analysis_history.csv").write_bytes(csv_bytes(schema, legacy))
             with self.assertLogs(level="WARNING"):
                 migrated, report = generate_reports(self.root, day, readings=2, days=2)
             self.assertEqual(len(migrated), 5)
@@ -249,7 +250,7 @@ class RatioTests(unittest.TestCase):
             self.assertAlmostEqual(migrated[3]["DeliveryQuantity"], 1400 / 1250)
             self.assertEqual(len(report), 1)
             self.assertEqual(report[0]["DeliveryQuantityThreshold"], 1)
-            self.assertIn("DeliveryQuantity2", (self.root / "accumulation_report.html").read_text())
+            self.assertIn("DeliveryQuantity2", (self.root / "reports" / "accumulation_report.html").read_text())
             migrated, _ = generate_reports(self.root, day, readings=2)
             self.assertEqual(migrated[2]["Interpretation"], "")
 
@@ -298,7 +299,7 @@ class RatioTests(unittest.TestCase):
             parse_csv(path.read_bytes().replace(b"PREV_CLOSE", b"OTHER"), day)
         with self.assertRaises(BhavcopyError):
             parse_csv(path.read_bytes().replace(b"DELIV_QTY", b"OTHER"), day)
-        (self.root / "analysis_history.csv").write_text("Unknown\nvalue\n")
+        (self.root / "reports" / "analysis_history.csv").write_text("Unknown\nvalue\n")
         with self.assertRaisesRegex(BhavcopyError, "Invalid history schema"):
             generate_reports(self.root, day)
 

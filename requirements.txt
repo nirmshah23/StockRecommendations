@@ -2,5 +2,6 @@ beautifulsoup4
 numpy
 pandas
 requests
+truststore>=0.10
 lxml
 python-dotenv
