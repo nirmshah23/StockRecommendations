@@ -14,7 +14,7 @@ from pathlib import Path
 from .download_bhavcopy import (
     BhavcopyError, accepted_observation, atomic_write, parse_dated_rows, positive_close,
 )
-from .nifty_screen import REPORT_NAME, screen_html
+from .nifty_screen import CSV_FIELDS, CSV_REPORT_NAME, REPORT_NAME, screen_report
 
 LOG = logging.getLogger(__name__)
 PREVIOUS_FIELDS = ["Date", "Symbol", "Series", "Close", "PreviousClose", "DeliveryPercentage", "PriceSMA",
@@ -28,7 +28,8 @@ FIELDS = PREVIOUS_FIELDS + QUANTITY_FIELDS
 DAY_FIELDS = ("Date", "PriceChangePct", "DeliveryGrowth", "DeliveryQuantity", "Interpretation", "SMAReadings")
 INTERPRETATION_SCORES = {"Accumulation": 1, "Speculative Trading": 0, "Distribution": -1}
 REPORT_FILENAMES = ("analysis_history.csv", "accumulation_report.csv", "accumulation_report.html",
-                    "interpretation_ranking_report.csv", "interpretation_ranking_report.html", REPORT_NAME)
+                    "interpretation_ranking_report.csv", "interpretation_ranking_report.html",
+                    CSV_REPORT_NAME, REPORT_NAME)
 
 
 def prepare_report_directory(output_dir, report_dir=None):
@@ -390,7 +391,9 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
                (reports / "interpretation_ranking_report.csv", csv_bytes(ranking_fields, ranking)),
                (reports / "interpretation_ranking_report.html", ranking_html.encode("utf-8"))]
     if nifty_members is not None:
-        nifty_html = screen_html(as_of, len(ranking_dates), ranking, nifty_members, nifty_rsi_cutoff)
+        nifty_html, nifty_rows = screen_report(
+            as_of, len(ranking_dates), ranking, nifty_members, nifty_rsi_cutoff)
+        outputs.append((reports / CSV_REPORT_NAME, csv_bytes(CSV_FIELDS, nifty_rows)))
         outputs.append((reports / REPORT_NAME, nifty_html.encode("utf-8")))
     for path, content in outputs:
         atomic_write(path, content)

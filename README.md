@@ -128,11 +128,11 @@ Outputs (all under `reports/`):
   all losses yield 0, and a flat history yields 50. Prices are unadjusted and RSI can
   differ from Screener due to available history or corporate actions.
 
-- `nifty50_rsi_report.html`: Nifty 50 constituents with RSI14 strictly below
+- `nifty50_rsi_report.csv` and `nifty50_rsi_report.html`: Nifty 50 constituents with RSI14 strictly below
   `BHAV_NIFTY50_RSI_THRESHOLD` (default `35` if unset), followed by other NSE
   ranking entries with the same Total Score and accumulation age. Both reports show
   an age of `-1` when there was no Accumulation in the report window.
-  The daily run fetches the official constituent list and replaces this report on each successful run.
+  The daily run fetches the official constituent list and replaces both files on each successful run.
 
 When every row of a structurally valid bhavcopy fails date or value validation, the
 file's date is treated as a trading holiday. Both report windows skip it and extend
@@ -392,4 +392,4 @@ Run from an environment with `beautifulsoup4`, `numpy`, `pandas`, `requests`, an
 python trade_recommendations.py
 ```
 
-The script keeps inputs, caches, and trade archives in `data/`. It writes `rsi_today.csv` and `trade_recommendations.log` to the root `reports/` and creates both directories as needed. Keep `.env` beside the script. Running it sends the email using the configured SMTP settings and updates the cache after successful delivery. Check `trade_recommendations.log` for errors and unresolved company mappings.
+The script keeps inputs, caches, trade archives, and `rsi_today.csv` in `data/`. It replaces `reports/trade_recommendations.log` each run and creates both directories as needed. Keep `.env` beside the script. Running it sends the email using the configured SMTP settings and updates the cache after successful delivery. Check `trade_recommendations.log` for errors and unresolved company mappings.

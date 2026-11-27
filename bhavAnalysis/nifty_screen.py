@@ -12,6 +12,9 @@ from .download_bhavcopy import BhavcopyError
 
 CONSTITUENTS_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv"
 REPORT_NAME = "nifty50_rsi_report.html"
+CSV_REPORT_NAME = "nifty50_rsi_report.csv"
+CSV_FIELDS = ("Date", "Group", "MatchedNiftySymbols", "Symbol", "Series", "RSI14",
+              "TotalScore", "DaysSinceLatestAccumulation")
 
 
 def rsi_cutoff():
@@ -40,7 +43,7 @@ def fetch_constituents():
     raise BhavcopyError("Invalid Nifty 50 constituent CSV")
 
 
-def screen_html(as_of, window, ranking, members, cutoff):
+def screen_report(as_of, window, ranking, members, cutoff):
     seeds = []
     matched_pairs = defaultdict(list)
     for row in ranking:
@@ -70,12 +73,21 @@ def screen_html(as_of, window, ranking, members, cutoff):
     ]
     if not matched_pairs:
         html.append('<p>No qualifying Nifty 50 stocks to match.</p>')
+    csv_rows = [
+        dict(row, Date=as_of, Group="Nifty 50 below cutoff", MatchedNiftySymbols="")
+        for row in seeds
+    ]
     for pair, symbols in sorted(matched_pairs.items()):
         score, age = pair
-        html.append(f'<h3>{escape(", ".join(sorted(symbols)))}, score {score}, age {age}</h3>')
+        matched_symbols = ", ".join(sorted(symbols))
+        html.append(f'<h3>{escape(matched_symbols)}, score {score}, age {age}</h3>')
         html.append(stock_table(matches[pair]) if matches[pair] else '<p>No exact matches.</p>')
+        csv_rows.extend(
+            dict(row, Date=as_of, Group="Exact match", MatchedNiftySymbols=matched_symbols)
+            for row in matches[pair]
+        )
     html.append(f'<p><a href="{CONSTITUENTS_URL}">Official NSE Nifty 50 constituent list</a></p></body></html>')
-    return "\n".join(html)
+    return "\n".join(html), [{field: row[field] for field in CSV_FIELDS} for row in csv_rows]
 
 
 def stock_table(rows):
