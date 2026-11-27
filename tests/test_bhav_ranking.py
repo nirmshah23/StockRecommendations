@@ -31,7 +31,9 @@ class InterpretationRankingTests(unittest.TestCase):
                     if symbol == "STALE" and i == 15:
                         continue
                     # RSI still uses closes when delivery percentage is unavailable.
-                    delivery = "-" if i == 5 else 20 + i
+                    delivery = "-" if i == 14 or (i == 5 and symbol == "UP") else 20 + i
+                    if i == 14:
+                        close = 1000  # This holiday's close would change the RSI.
                     rows.append(f"{symbol},EQ,{day:%d-%b-%Y},{close},{delivery},100,{100 + i}")
                 (root / f"sec_bhavdata_full_{day:%d%m%Y}.csv").write_text(
                     "SYMBOL,SERIES,DATE1,CLOSE_PRICE,DELIV_PER,PREV_CLOSE,DELIV_QTY\n" + "\n".join(rows))
@@ -41,6 +43,9 @@ class InterpretationRankingTests(unittest.TestCase):
             self.assertEqual(float(saved["UP"]["RSI14"]), 100)
             self.assertEqual(float(saved["DOWN"]["RSI14"]), 0)
             self.assertEqual(saved["STALE"]["RSI14"], "")
+            self.assertEqual([saved["UP"]["Date1"], saved["UP"]["Date2"]],
+                             ["2026-10-14", "2026-10-16"])
+            self.assertEqual(saved["UP"]["DaysSinceLatestAccumulation"], "0")
             self.assertIn("DaysSinceLatestAccumulation", saved["UP"])
             html = (root / "reports" / "interpretation_ranking_report.html").read_text(encoding="utf-8")
             self.assertIn("<th>RSI14</th>", html)
@@ -119,9 +124,9 @@ class InterpretationRankingTests(unittest.TestCase):
         counts = {(row["Symbol"], row["Series"]): row["DaysSinceLatestAccumulation"]
                   for row in ranking}
         self.assertEqual(counts, {("ABC", "EQ"): 1, ("ABC", "BE"): 0,
-                                  ("MISSING", "EQ"): 2, ("NONE", "EQ"): ""})
+                                  ("MISSING", "EQ"): 2, ("NONE", "EQ"): -1})
         self.assertEqual(fields[fields.index("RSI14") + 1], "DaysSinceLatestAccumulation")
-        self.assertIn("Blank means no Accumulation in the window", html)
+        self.assertIn("-1 means no Accumulation in the window", html)
 
     def test_empty_ranking(self):
         fields, ranking, html, diagnostics = interpretation_ranking([], ["2026-11-16"], date(2026, 11, 16), 1)
@@ -145,7 +150,7 @@ class InterpretationRankingTests(unittest.TestCase):
             source(date(2026, 11, 16), 130, 50, 400)
             source(date(2026, 11, 17), 10000, 100, 10000)
             # Seed only the latest date, then fill missing history with a larger window.
-            generate_reports(root, date(2026, 11, 16), readings=1)
+            generate_reports(root, date(2026, 11, 16), readings=1, days=1)
             history, _ = generate_reports(root, date(2026, 11, 16), readings=3)
             self.assertEqual([row["Date"] for row in history],
                              ["2026-11-12", "2026-11-13", "2026-11-16"])

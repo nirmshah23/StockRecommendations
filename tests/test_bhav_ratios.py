@@ -144,6 +144,8 @@ class RatioTests(unittest.TestCase):
         history, report = generate_reports(self.root, day)
         self.assertEqual(len(history), 3)  # Previously calculated latest row removed.
         self.assertEqual(report, [])
+        html = (self.root / "reports" / "interpretation_ranking_report.html").read_text(encoding="utf-8")
+        self.assertIn(str(day - timedelta(days=1)), html.split("</h1>", 1)[0])
         history, _ = generate_reports(self.root, day, rebuild=True)
         self.assertEqual(history[0]["Close"], 50)
 
@@ -160,20 +162,42 @@ class RatioTests(unittest.TestCase):
         self.assertIn("No qualifying stocks", (self.root / "reports" / "accumulation_report.html").read_text(encoding="utf-8"))
 
     def test_mixed_dates_keep_matching_rows(self):
-        day = self.source(0, extra="XYZ, EQ, 08-Nov-2026, 200, 50, 100, 1000\n")
+        day = self.source(0, extra="XYZ, EQ, 08-Nov-2026, 200, 50, 100, 1000\n"
+                                  "XYZ, EQ, 09-Nov-2026, 200, -, 100, 1000\n")
         with self.assertLogs(level="WARNING"):
             history, _ = generate_reports(self.root, day)
         self.assertEqual([row["Symbol"] for row in history], ["ABC"])
 
-    def test_excluded_latest_date_breaks_three_date_streak(self):
+    def test_holiday_is_skipped_in_both_report_windows(self):
         for i in range(5):
             day = self.source(i, close=100 + i * 10, delivery=20 + i * 10)
         generate_reports(self.root, day, rebuild=True)
-        # Do not fall back to an older valid date if a saved session is excluded.
-        self.source(3, delivery="-")
+        holiday = self.source(3, delivery="-").isoformat()
         with self.assertLogs(level="WARNING"):
-            _, report = generate_reports(self.root, day, rebuild=True)
-        self.assertEqual(report, [])
+            history, report = generate_reports(self.root, day, readings=3, rebuild=True)
+        self.assertNotIn(holiday, {row["Date"] for row in history})
+        dates = [(self.start + timedelta(days=i)).isoformat() for i in (1, 2, 4)]
+        self.assertEqual(len(report), 1)
+        self.assertEqual([report[0][f"Date{i}"] for i in range(1, 4)], dates)
+        reports = self.root / "reports"
+        with (reports / "interpretation_ranking_report.csv").open(newline="") as handle:
+            ranked = next(csv.DictReader(handle))
+        self.assertEqual([ranked[f"Date{i}"] for i in range(1, 4)], dates)
+        self.assertEqual(ranked["AvailableDateCount"], "3")
+        self.assertEqual(ranked["MissingDayCount"], "0")
+        for name in ("accumulation_report.html", "interpretation_ranking_report.html"):
+            self.assertIn("trading holiday; all 1 rows rejected",
+                          (reports / name).read_text(encoding="utf-8"))
+
+    def test_no_valid_session_preserves_reports(self):
+        day = self.source(0)
+        generate_reports(self.root, day)
+        reports = self.root / "reports"
+        before = {path.name: path.read_bytes() for path in reports.iterdir()}
+        self.source(0, row_day=day - timedelta(days=1))
+        with self.assertRaisesRegex(BhavcopyError, "No valid saved trading session"):
+            generate_reports(self.root, day)
+        self.assertEqual({path.name: path.read_bytes() for path in reports.iterdir()}, before)
 
     def test_future_source_not_used_for_current_average(self):
         day = self.source(0)

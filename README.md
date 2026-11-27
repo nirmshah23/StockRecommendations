@@ -4,8 +4,8 @@
 
 Run `python -m bhavAnalysis` from the project root to download the latest published
 NSE `sec_bhavdata_full_DDMMYYYY.csv` into `data/bhavcopy/` and generate reports
-and analysis history in `data/bhavcopy/reports/`.
-Existing reports and history in `data/bhavcopy/` are moved into `reports/`
+and analysis history in `reports/`.
+Existing reports and history in `data/bhavcopy/` or `data/bhavcopy/reports/` are moved into the root `reports/`
 automatically; differing files at both locations cause an error rather than overwrite.
 Source: https://www.nseindia.com/all-reports (Full Bhavcopy and Security Deliverable data).
 The module uses `PREV_CLOSE`, `CLOSE_PRICE`, `DELIV_PER`, and `DELIV_QTY` from this combined file, not UDiFF.
@@ -26,6 +26,7 @@ BHAV_PRICE_CHANGE_THRESHOLD=0
 BHAV_DELIVERY_GROWTH_THRESHOLD=1
 BHAV_DELIVERY_QUANTITY_THRESHOLD=1
 BHAV_ACCUMULATION_DAYS=3
+BHAV_NIFTY50_RSI_THRESHOLD=36
 ```
 
 The shared SMA window must be a positive integer. Every average excludes the current
@@ -98,7 +99,7 @@ or bounded-recalculation behavior. Unknown history schemas remain errors.
 Source files require `PREV_CLOSE` and `DELIV_QTY` columns. Reports include
 `DeliveryQuantity1`, etc., and `DeliveryQuantityThreshold` alongside existing metrics.
 
-Outputs (all under `data/bhavcopy/reports/`):
+Outputs (all under `reports/`):
 
 - `analysis_history.csv`: date, symbol/series, source values, averages, reading count,
   price change percentage, delivery percentage/quantity ratios, interpretation, and configured window.
@@ -120,23 +121,34 @@ Outputs (all under `data/bhavcopy/reports/`):
   `RSI14` is calculated independently for each symbol/series using saved closing prices
   through the report date, including that date. It uses Wilder smoothing, seeded with
   average gains/losses over the first 14 changes (15 valid closes), and all subsequent
-  saved closes, independently of `BHAV_SMA_READINGS`. Missing/invalid closes are skipped;
-  delivery availability does not affect RSI. Values remain blank with diagnostics if
+  saved trading-session closes, independently of `BHAV_SMA_READINGS`. Missing/invalid
+  closes are skipped. On trading sessions, RSI includes valid closes even when the
+  security's delivery data is unavailable. Values remain blank with diagnostics if
   history is insufficient or the report-date close is missing. All gains yield 100,
   all losses yield 0, and a flat history yields 50. Prices are unadjusted and RSI can
   differ from Screener due to available history or corporate actions.
 
-The required consecutive dates come from filenames: a missing/excluded observation breaks the
-streak. Missing historical analysis inside the ranking window is filled automatically;
-accumulation matches still require the configured number of valid consecutive dates. Empty reports are
-still generated. HTML includes data exclusion diagnostics. Outputs use atomic
+- `nifty50_rsi_report.html`: Nifty 50 constituents with RSI14 strictly below
+  `BHAV_NIFTY50_RSI_THRESHOLD` (default `35` if unset), followed by other NSE
+  ranking entries with the same Total Score and accumulation age. Both reports show
+  an age of `-1` when there was no Accumulation in the report window.
+  The daily run fetches the official constituent list and replaces this report on each successful run.
+
+When every row of a structurally valid bhavcopy fails date or value validation, the
+file's date is treated as a trading holiday. Both report windows skip it and extend
+backward when earlier sessions are available. A missing observation on a trading
+session still breaks an accumulation streak and counts as a missing day in ranking.
+Missing historical analysis inside either window is filled automatically. Both HTML
+reports and the log identify skipped holidays. If the requested date is a holiday,
+both reports use the latest valid session. Outputs use atomic
 file replacement after calculation; failed downloads/calculations retain previous
 reports. Every successful fresh download overwrites the existing same-date source.
 
 The downloader searches backwards from today in IST for up to 30 calendar days,
-including weekends for special sessions. HTTP 404/410 means missing; other errors
-are retried with backoff and a second archive host, and unresolved errors stop the
-module rather than presenting an older file as latest. Availability is subject to
+including weekends for special sessions. HTTP 404/410 means missing. When an archive
+returns a fully rejected file, the downloader checks the alternate archive before
+skipping the date. Errors are retried with backoff and a second archive host, and
+unresolved errors stop the module. Availability is subject to
 NSE publication delays, outages, and access restrictions.
 
 Options: `--output-dir PATH`, `--lookback 30`, `--attempts 3`, and
@@ -147,7 +159,7 @@ and set the working directory to the project root. No scheduled task is installe
 ## Local configuration
 
 Personal holdings, trade imports, Screener session cookies, mapping data, caches,
-and generated reports are stored in `data/` and excluded from Git. Supply your own `tradebook.csv`,
+are stored in `data/`. Generated reports and logs are stored in the root `reports/`. Both folders are excluded from Git. Supply your own `tradebook.csv`,
 `mapping.csv`, `rsi_data.csv`, and Netscape-format `cookies.txt` using the input
 columns documented below, placing these files in `data/`. The RSI cache must contain data from a previous run.
 
@@ -380,4 +392,4 @@ Run from an environment with `beautifulsoup4`, `numpy`, `pandas`, `requests`, an
 python trade_recommendations.py
 ```
 
-The script reads and writes all inputs, caches, trade archives, reports, and logs in `data/` relative to its own directory. It creates this directory when needed. Keep `.env` beside the script. All data filenames above refer to files inside `data/`. Running it sends the email using the configured SMTP settings and updates the cache after successful delivery. Check `trade_recommendations.log` for errors and unresolved company mappings.
+The script keeps inputs, caches, and trade archives in `data/`. It writes `rsi_today.csv` and `trade_recommendations.log` to the root `reports/` and creates both directories as needed. Keep `.env` beside the script. Running it sends the email using the configured SMTP settings and updates the cache after successful delivery. Check `trade_recommendations.log` for errors and unresolved company mappings.

@@ -36,6 +36,29 @@ class BhavcopyTests(unittest.TestCase):
         with self.assertRaises(BhavcopyError):
             fetch_day(session, date(2026, 11, 13), attempts=1)
 
+    def test_fully_rejected_archive_checks_alternate_host(self):
+        day = date(2026, 11, 13)
+        rejected = Mock(status_code=200, content=archive(day, "12-Nov-2026"))
+        accepted = Mock(status_code=200, content=archive(day))
+        session = Mock()
+        for alternate, expected in ((accepted, archive(day)), (Mock(status_code=404), None)):
+            session.get.side_effect = [rejected, alternate]
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(fetch_day(session, day, attempts=1), expected)
+        session.get.side_effect = [rejected, requests.Timeout("offline")]
+        with self.assertRaises(BhavcopyError):
+            fetch_day(session, day, attempts=1)
+
+    def test_download_skips_fully_rejected_date(self):
+        day = date(2026, 11, 13)
+        previous = date(2026, 11, 12)
+        invalid_values = archive(day).replace(b", 40,", b", -,")
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("bhavAnalysis.download_bhavcopy.fetch_day",
+                       side_effect=[invalid_values, archive(previous)]):
+                self.assertEqual(download_latest(directory, day)[0], previous)
+            self.assertFalse((Path(directory) / "sec_bhavdata_full_13112026.csv").exists())
+
     def test_missing_weekend_search_and_saved_files(self):
         friday = date(2026, 11, 13)
         with tempfile.TemporaryDirectory() as directory:

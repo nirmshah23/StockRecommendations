@@ -29,11 +29,12 @@ from company_news import collect_company_news, log_company_news
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
+REPORT_DIR = DATA_DIR.parent / "reports"
 TRADEBOOK_FILE = DATA_DIR / "tradebook.csv"
 NEW_TRADES_FILE = DATA_DIR / "new_trades.csv"
 MAPPING_FILE = DATA_DIR / "mapping.csv"
-LOG_FILE = DATA_DIR / "trade_recommendations.log"
-RSI_FILE = DATA_DIR / "rsi_today.csv"
+LOG_FILE = REPORT_DIR / "trade_recommendations.log"
+RSI_FILE = REPORT_DIR / "rsi_today.csv"
 RSI_CACHE_FILE = DATA_DIR / "rsi_data.csv"
 RSI_OVERBOUGHT_THRESHOLD = 70
 RSI_OVERSOLD_THRESHOLD = 30
@@ -43,6 +44,7 @@ VALUE_SCREEN_URL = "https://www.screener.in/screens/3625642/value-companies-show
 
 def setup_logging():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",

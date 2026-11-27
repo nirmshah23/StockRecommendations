@@ -11,7 +11,10 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from .download_bhavcopy import BhavcopyError, atomic_write, parse_csv
+from .download_bhavcopy import (
+    BhavcopyError, accepted_observation, atomic_write, parse_dated_rows, positive_close,
+)
+from .nifty_screen import REPORT_NAME, screen_html
 
 LOG = logging.getLogger(__name__)
 PREVIOUS_FIELDS = ["Date", "Symbol", "Series", "Close", "PreviousClose", "DeliveryPercentage", "PriceSMA",
@@ -25,18 +28,24 @@ FIELDS = PREVIOUS_FIELDS + QUANTITY_FIELDS
 DAY_FIELDS = ("Date", "PriceChangePct", "DeliveryGrowth", "DeliveryQuantity", "Interpretation", "SMAReadings")
 INTERPRETATION_SCORES = {"Accumulation": 1, "Speculative Trading": 0, "Distribution": -1}
 REPORT_FILENAMES = ("analysis_history.csv", "accumulation_report.csv", "accumulation_report.html",
-                    "interpretation_ranking_report.csv", "interpretation_ranking_report.html")
+                    "interpretation_ranking_report.csv", "interpretation_ranking_report.html", REPORT_NAME)
 
 
-def prepare_report_directory(output_dir):
+def prepare_report_directory(output_dir, report_dir=None):
     """Move legacy generated files into reports without overwriting different files."""
     root = Path(output_dir)
-    reports = root / "reports"
-    legacy = [root / name for name in REPORT_FILENAMES if (root / name).exists()]
-    for source in legacy:
-        destination = reports / source.name
-        if destination.exists() and destination.read_bytes() != source.read_bytes():
-            raise BhavcopyError(f"Conflicting report files: {source} and {destination}; reconcile before running")
+    reports = Path(report_dir) if report_dir is not None else root / "reports"
+    old_directories = [directory for directory in (root / "reports", root) if directory != reports]
+    legacy = []
+    for name in REPORT_FILENAMES:
+        sources = [directory / name for directory in old_directories if (directory / name).exists()]
+        if not sources:
+            continue
+        destination = reports / name
+        reference = destination if destination.exists() else sources[0]
+        if any(source != reference and source.read_bytes() != reference.read_bytes() for source in sources):
+            raise BhavcopyError(f"Conflicting report files for {name}; reconcile before running")
+        legacy.extend(sources)
     reports.mkdir(parents=True, exist_ok=True)
     for source in legacy:
         destination = reports / source.name
@@ -79,7 +88,7 @@ def interpretation_ranking(history, dates, as_of, readings, latest_rsi=None):
                     ScoredDayCount=0, MissingDayCount=0, TotalScore=0,
                     AccumulationSum=0, DistributionSum=0, SpeculativeTradingDays=0,
                     RSI14=(latest_rsi or {}).get((symbol, series), ""),
-                    DaysSinceLatestAccumulation="")
+                    DaysSinceLatestAccumulation=-1)
         for i, day in enumerate(dates, 1):
             label = lookup.get((day, symbol, series), {}).get("Interpretation", "")
             score = INTERPRETATION_SCORES.get(label)
@@ -118,7 +127,7 @@ def interpretation_ranking(history, dates, as_of, readings, latest_rsi=None):
             'unavailable values are blank. DaysSinceLatestAccumulation counts available trading dates '
             'after the latest Accumulation in the report window, including dates with missing '
             'interpretations; 0 means the latest report reading is Accumulation. '
-            'Blank means no Accumulation in the window.</p>' + table)
+            '-1 means no Accumulation in the window.</p>' + table)
     return fields, report, html, diagnostics
 
 def report_fields(days):
@@ -194,10 +203,10 @@ def csv_bytes(fields, rows):
 
 
 def generate_reports(output_dir, as_of, readings=10, rebuild=False,
-                     price_threshold=0, delivery_threshold=1, days=3, quantity_threshold=1):
+                     price_threshold=0, delivery_threshold=1, days=3, quantity_threshold=1,
+                     *, nifty_members=None, nifty_rsi_cutoff=35, report_dir=None):
     """Use raw observations for windows; calculate target dates and ranking gaps."""
     root = Path(output_dir)
-    reports = prepare_report_directory(root)
     sources = []
     for path in root.glob("sec_bhavdata_full_*.csv"):
         match = re.fullmatch(r"sec_bhavdata_full_(\d{8})\.csv", path.name)
@@ -211,10 +220,58 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
     sources.sort()
     if as_of not in {day for day, _ in sources}:
         raise BhavcopyError("Downloaded date has no source file")
-    target_dates = {day for day, _ in sources[-readings:]} if rebuild else {as_of}
-    target_labels = {day.isoformat() for day in target_dates}
-    ranking_dates = [day.isoformat() for day, _ in sources[-readings:]]
 
+    diagnostics = []
+    session_dates, holidays, observations = [], set(), {}
+    rsi_closes = defaultdict(list)
+    for day, path in sources:
+        try:
+            rows, raw_count = parse_dated_rows(path.read_bytes(), day)
+        except BhavcopyError as exc:
+            if day == as_of:
+                raise
+            message = f"Excluded {path.name}: {exc}"
+            LOG.warning(message)
+            diagnostics.append(message)
+            # A structurally invalid archive can represent a missing trading session.
+            session_dates.append(day)
+            continue
+
+        accepted = []
+        for row in rows:
+            observation = accepted_observation(row)
+            if observation is not None:
+                accepted.append((row["SYMBOL"], row["SERIES"], *observation,
+                                 row["PREV_CLOSE"], row["DELIV_QTY"]))
+        excluded = raw_count - len(accepted)
+        if not accepted:
+            holidays.add(day.isoformat())
+            message = f"Treating {path.name} as a trading holiday; all {excluded} rows rejected"
+        else:
+            session_dates.append(day)
+            observations[day] = accepted
+            # On trading sessions RSI also uses valid closes from rows without delivery data.
+            for row in rows:
+                close = positive_close(row)
+                if close is not None:
+                    rsi_closes[row["SYMBOL"], row["SERIES"]].append((day, close))
+            message = f"{path.name}: excluded {excluded} date/value rows"
+        if excluded:
+            LOG.warning(message)
+            diagnostics.append(message)
+
+    if not observations:
+        raise BhavcopyError(f"No valid saved trading session through {as_of}")
+    as_of = max(observations)
+    session_dates = [day for day in session_dates if day <= as_of]
+    rebuild_dates = set(session_dates[-readings:])
+    target_dates = rebuild_dates if rebuild else {as_of}
+    target_labels = {day.isoformat() for day in target_dates}
+    ranking_dates = [day.isoformat() for day in session_dates[-readings:]]
+    latest_dates = [day.isoformat() for day in session_dates[-days:]]
+    backfill_dates = set(ranking_dates + latest_dates)
+
+    reports = prepare_report_directory(root, report_dir)
     history_path = reports / "analysis_history.csv"
     retained = []
     upgrade = False
@@ -225,10 +282,10 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
             if reader.fieldnames != FIELDS and not upgrade:
                 raise BhavcopyError("Invalid history schema; repair or remove analysis_history.csv")
             if upgrade:
-                target_dates = {day for day, _ in sources[-readings:]}
+                target_dates = rebuild_dates
                 target_labels = {day.isoformat() for day in target_dates}
             for row in reader:
-                if row["Date"] in target_labels:
+                if row["Date"] in target_labels or row["Date"] in holidays:
                     continue
                 if upgrade:
                     row.pop("PriceGrowth", None)
@@ -240,55 +297,27 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
 
     windows = defaultdict(lambda: deque(maxlen=readings))
     quantity_windows = defaultdict(lambda: deque(maxlen=readings))
-    calculated, diagnostics = [], []
-    rsi_closes = defaultdict(list)
+    calculated = []
     if upgrade:
         message = "History upgraded: latest saved dates recalculated; older interpretations cleared"
         LOG.warning(message)
         diagnostics.append(message)
-    for day, path in sources:
-        try:
-            rows = parse_csv(path.read_bytes(), day)
-        except BhavcopyError as exc:
-            if day == as_of:
-                raise
-            message = f"Excluded {path.name}: {exc}"
-            LOG.warning(message)
-            diagnostics.append(message)
-            continue
-        # Record date exclusions in the report as well as the parser log.
-        with path.open(encoding="utf-8-sig", newline="") as handle:
-            raw_count = sum(1 for _ in csv.DictReader(handle, skipinitialspace=True))
-        excluded = raw_count - len(rows)
-        for row in rows:
-            # RSI depends only on closing prices, independently of delivery availability.
-            try:
-                rsi_close = float(row["CLOSE_PRICE"])
-                if math.isfinite(rsi_close) and rsi_close > 0:
-                    rsi_closes[row["SYMBOL"], row["SERIES"]].append((day, rsi_close))
-            except ValueError:
-                pass
-            try:
-                close, delivery = float(row["CLOSE_PRICE"]), float(row["DELIV_PER"])
-                if not (math.isfinite(close) and close > 0 and
-                        math.isfinite(delivery) and 0 <= delivery <= 100):
-                    raise ValueError("Invalid observation")
-            except ValueError:
-                excluded += 1
-                continue
-            key = row["SYMBOL"], row["SERIES"]
+    for day, rows in observations.items():
+        label_date = day.isoformat()
+        for symbol, series, close, delivery, raw_previous, raw_quantity in rows:
+            key = symbol, series
             window = windows[key]
             quantity_window = quantity_windows[key]
             try:
-                quantity = float(row["DELIV_QTY"])
+                quantity = float(raw_quantity)
                 if not math.isfinite(quantity) or quantity < 0:
                     raise ValueError()
             except ValueError:
                 quantity = ""
             # Read the prior windows before appending today's values, even for N=1.
-            if day in target_dates or (day.isoformat() in ranking_dates and
-                                      (day.isoformat(), *key) not in cached_keys):
-                previous_close, price_change = price_change_pct(close, row["PREV_CLOSE"])
+            if day in target_dates or (label_date in backfill_dates and
+                                      (label_date, *key) not in cached_keys):
+                previous_close, price_change = price_change_pct(close, raw_previous)
                 price_sma = sum(value[0] / len(window) for value in window) if window else ""
                 delivery_sma = sum(value[1] / len(window) for value in window) if window else ""
                 quantity_sma = sum(value / len(quantity_window) for value in quantity_window) if quantity_window else ""
@@ -303,17 +332,13 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
                     LOG.warning(message)
                     diagnostics.append(message)
                 calculated.append(dict(zip(FIELDS, [
-                    day.isoformat(), *key, close, previous_close, delivery, price_sma, delivery_sma,
+                    label_date, *key, close, previous_close, delivery, price_sma, delivery_sma,
                     len(window), price_change, delivery_growth, label, readings,
                     quantity, quantity_sma, len(quantity_window), quantity_ratio,
                 ])))
             window.append((close, delivery))
             if quantity != "":
                 quantity_window.append(quantity)
-        if excluded:
-            message = f"{path.name}: excluded {excluded} date/value rows"
-            LOG.warning(message)
-            diagnostics.append(message)
 
     history = sorted(retained + calculated, key=lambda row: (row["Date"], row["Symbol"], row["Series"]))
     # Reclassify cached metrics without recomputing their prior-only SMAs.
@@ -323,7 +348,6 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
             row["Interpretation"] = interpretation(float(row["PriceChangePct"]), float(row["DeliveryGrowth"]),
                                                    float(row["DeliveryQuantity"]), price_threshold,
                                                    delivery_threshold, quantity_threshold)
-    latest_dates = [day.isoformat() for day, _ in sources[-days:]]
     lookup = {(row["Date"], row["Symbol"], row["Series"]): row for row in history}
     report = []
     if len(latest_dates) == days:
@@ -365,6 +389,9 @@ def generate_reports(output_dir, as_of, readings=10, rebuild=False,
                (reports / "accumulation_report.html", html.encode("utf-8")),
                (reports / "interpretation_ranking_report.csv", csv_bytes(ranking_fields, ranking)),
                (reports / "interpretation_ranking_report.html", ranking_html.encode("utf-8"))]
+    if nifty_members is not None:
+        nifty_html = screen_html(as_of, len(ranking_dates), ranking, nifty_members, nifty_rsi_cutoff)
+        outputs.append((reports / REPORT_NAME, nifty_html.encode("utf-8")))
     for path, content in outputs:
         atomic_write(path, content)
     LOG.info("Calculated %d observations; %d accumulation matches", len(calculated), len(report))

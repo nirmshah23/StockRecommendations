@@ -38,3 +38,4 @@ company_news.html
 # Local data directory
 /data/*
 !/data/.gitkeep
+/reports/

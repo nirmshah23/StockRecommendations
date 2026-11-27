@@ -4,6 +4,7 @@ import argparse
 import csv
 import io
 import logging
+import math
 import os
 import tempfile
 import time
@@ -23,6 +24,12 @@ class BhavcopyError(RuntimeError):
 
 def parse_csv(content, day):
     """Validate structure; return only rows matching the filename's date."""
+    rows, _ = parse_dated_rows(content, day)
+    return rows
+
+
+def parse_dated_rows(content, day):
+    """Return date-matching rows and the total number of source rows."""
     try:
         rows = csv.DictReader(io.StringIO(content.decode("utf-8-sig")), skipinitialspace=True, strict=True)
         if rows.fieldnames:
@@ -53,9 +60,28 @@ def parse_csv(content, day):
             raise BhavcopyError("Empty bhavcopy")
         if skipped:
             LOG.warning("%s: skipped %d rows with mismatched/invalid dates", day, skipped)
-        return valid
+        return valid, count
     except (UnicodeError, csv.Error, KeyError) as exc:
         raise BhavcopyError(f"Invalid bhavcopy: {exc}") from exc
+
+
+def positive_close(row):
+    try:
+        close = float(row["CLOSE_PRICE"])
+    except ValueError:
+        return None
+    return close if math.isfinite(close) and close > 0 else None
+
+
+def accepted_observation(row):
+    close = positive_close(row)
+    try:
+        delivery = float(row["DELIV_PER"])
+    except ValueError:
+        return None
+    if close is not None and 0 <= delivery <= 100:
+        return close, delivery
+    return None
 
 
 def atomic_write(path, content):
@@ -72,7 +98,7 @@ def atomic_write(path, content):
 
 
 def fetch_day(session, day, attempts=3):
-    """Return None only for confirmed missing files; outages remain errors."""
+    """Return None for missing files or holidays; outages remain errors."""
     filename = f"sec_bhavdata_full_{day:%d%m%Y}.csv"
     errors = []
     for host in HOSTS:
@@ -83,7 +109,11 @@ def fetch_day(session, day, attempts=3):
                 if response.status_code in (404, 410):
                     break
                 response.raise_for_status()
-                parse_csv(response.content, day)
+                rows, count = parse_dated_rows(response.content, day)
+                if not any(accepted_observation(row) is not None for row in rows):
+                    LOG.warning("%s: treating %s as a trading holiday; all %d rows rejected",
+                                host, filename, count)
+                    break
                 return response.content
             except (requests.RequestException, BhavcopyError) as exc:
                 if attempt + 1 == attempts:
@@ -114,8 +144,11 @@ def download_latest(output_dir, as_of=None, lookback=30, attempts=3):
             content = fetch_day(session, day, attempts)
             if content is None:
                 continue
-            parse_csv(content, day)
             path = output_dir / f"sec_bhavdata_full_{day:%d%m%Y}.csv"
+            rows, count = parse_dated_rows(content, day)
+            if not any(accepted_observation(row) is not None for row in rows):
+                LOG.warning("Treating %s as a trading holiday; all %d rows rejected", path.name, count)
+                continue
             atomic_write(path, content)
             return day, path
     raise BhavcopyError(f"No published bhavcopy found in {lookback} calendar days ending {as_of}")
@@ -124,10 +157,13 @@ def download_latest(output_dir, as_of=None, lookback=30, attempts=3):
 def main():
     from dotenv import load_dotenv
     from .analysis import configuration, generate_reports
+    from .nifty_screen import fetch_constituents, rsi_cutoff
 
-    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+    project_root = Path(__file__).resolve().parent.parent
+    default_output_dir = project_root / "data" / "bhavcopy"
+    load_dotenv(project_root / ".env", override=True)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent.parent / "data" / "bhavcopy")
+    parser.add_argument("--output-dir", type=Path, default=default_output_dir)
     parser.add_argument("--as-of", type=date.fromisoformat, help="Search backwards from YYYY-MM-DD (default: today in IST)")
     parser.add_argument("--lookback", type=int, default=30)
     parser.add_argument("--attempts", type=int, default=3)
@@ -135,8 +171,13 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         readings, rebuild, price_threshold, delivery_threshold, quantity_threshold, days = configuration()
+        cutoff = rsi_cutoff()
+        members = fetch_constituents()
         day, path = download_latest(args.output_dir, args.as_of, args.lookback, args.attempts)
-        generate_reports(args.output_dir, day, readings, rebuild, price_threshold, delivery_threshold, days, quantity_threshold=quantity_threshold)
+        report_dir = project_root / "reports" if args.output_dir.resolve() == default_output_dir else None
+        generate_reports(args.output_dir, day, readings, rebuild, price_threshold, delivery_threshold,
+                         days, quantity_threshold=quantity_threshold, nifty_members=members,
+                         nifty_rsi_cutoff=cutoff, report_dir=report_dir)
     except (BhavcopyError, OSError, ValueError) as exc:
         LOG.error("bhavAnalysis failed: %s", exc)
         return 1
