@@ -468,13 +468,16 @@ def main(news_only=False):
     # ticker/Symbol (for example ITC, NTPC and UPL). Parse the table first,
     # then resolve the identifier to the stable Symbol used by tradebook.csv.
     raw_table = pd.read_html(StringIO(str(table)))[0]
-    required_columns = ["Company", "CMP  Rs.", "RSI", "52w High  Rs."]
+    # Screener and pandas can render different spacing before the currency unit.
+    raw_headers = raw_table.columns.tolist()
+    raw_table.columns = [" ".join(column.split()) for column in raw_headers]
+    required_columns = ["Company", "CMP Rs.", "RSI", "52w High Rs."]
     missing_columns = [c for c in required_columns if c not in raw_table.columns]
     if missing_columns:
         raise ValueError(
             "Unexpected Screener table columns. Missing: "
             + ", ".join(missing_columns)
-            + f". Found: {raw_table.columns.tolist()}"
+            + f". Found: {raw_headers}"
         )
 
     df_rsi = raw_table[required_columns].copy()
