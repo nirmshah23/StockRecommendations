@@ -130,7 +130,7 @@ Outputs (all under `reports/`):
 
 - `nifty50_rsi_report.csv` and `nifty50_rsi_report.html`: Nifty 50 constituents with RSI14 strictly below
   `BHAV_NIFTY50_RSI_THRESHOLD` (default `35` if unset), followed by other NSE
-  ranking entries with the same Total Score and accumulation age. Both reports show
+  ranking entries with the same Accumulation, Distribution, and Speculation counts. Both reports show
   an age of `-1` when there was no Accumulation in the report window.
   The daily run fetches the official constituent list and replaces both files on each successful run.
 
